@@ -72,6 +72,12 @@ never estimated. `make measure` re-measures the pins and fails on drift.
 - **DP (direct page):** 256 bytes, the fast/short-addressing page — its own
   scarce sub-allocation, shared engine+user, global/scene-scoped.
 - **No WRAM↔WRAM DMA** `fullsnes:408`.
+- **A copy of bank 0's ROM window (`mirrors_rom`):** code that runs with
+  DB = `$7E` (to reach WRAM above `$2000` absolute) reads its bank-0 ROM
+  tables wrong, since `$7E:8000-$FFFF` is WRAM. A game can copy the window
+  there and declare the copy as a pinned `[[claims.wram]]` with
+  `mirrors_rom = true` (pinned inside `$8000-$FFFF`). Its bare 16-bit range
+  is then the ROM's own, so `no_literals` checks only its long `$7E` form.
 
 ### SRAM — battery-backed cart RAM, the program-wide persistent class
 

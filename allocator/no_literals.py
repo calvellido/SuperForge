@@ -302,7 +302,9 @@ def _allocated_hit(value: int, placements: list[dict]) -> str | None:
         cls, start, size = p["class"], p["start"], p["size"]
         end = start + size
         if cls == "wram":
-            if start <= value < end and value >= 0x100:
+            # a mirrors_rom block's bare range is the ROM's own (its labels,
+            # read through the copy with DB = $7E): only its long form narrates it
+            if start <= value < end and value >= 0x100 and not p.get("mirrors_rom"):
                 return f"WRAM claim {p['sym']} [${start:04X}..${end:04X})"
             long_start, long_end = 0x7E0000 + start, 0x7E0000 + end
             if long_start <= value < long_end:

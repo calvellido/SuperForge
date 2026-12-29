@@ -146,3 +146,41 @@ def test_emitted_symbol_carries_the_pin(tmp_path):
     inc = (out / "engine_state_globals.inc").read_text()
     assert any("ES_TAD_BSS" in ln and "1F00" in ln for ln in inc.splitlines()), \
         "ES_TAD_BSS symbol does not carry the pinned address"
+
+
+# -- mirrors_rom: a pinned copy of the ROM window its 16-bit addresses name ----
+
+MIRROR = '[[claims.wram]]\nname = "romcopy"\nbytes = 0x8000\nat = 0x8000\nmirrors_rom = true\n'
+
+
+def test_mirrors_rom_must_be_pinned_in_the_upper_half(tmp_path):
+    for body in ('[[claims.wram]]\nname = "x"\nbytes = 16\nmirrors_rom = true\n',
+                 '[[claims.wram]]\nname = "x"\nbytes = 16\nat = 0x1F00\nmirrors_rom = true\n',
+                 '[[claims.wram]]\nname = "x"\nbytes = 0x8001\nat = 0x8000\nmirrors_rom = true\n'):
+        with pytest.raises(SchemaError, match="mirrors_rom claim must be pinned"):
+            feature(tmp_path, "bad", body)
+
+
+def test_mirrors_rom_is_wram_only(tmp_path):
+    with pytest.raises(SchemaError):
+        feature(tmp_path, "bad", '[[claims.dp]]\nname = "x"\nbytes = 2\nat = 0xF0\nmirrors_rom = true\n')
+
+
+def test_mirrors_rom_rides_the_symbol_map_and_narrows_the_gate(tmp_path):
+    """The copy's bare range is the ROM's (masks like #$FFFF are not narrated
+    WRAM there); its long $7E form still is. A plain pin keeps both."""
+    import json
+    from no_literals import _allocated_hit
+    a = feature(tmp_path, "mir", MIRROR + '[[claims.wram]]\nname = "pool"\nbytes = 0x100\nat = 0x2100\n')
+    alloc = compose(tmp_path, [a], [("s", [])], globals_=["mir"])
+    out = tmp_path / "out"
+    emit(alloc, out)
+    jmap = json.loads((out / "symbol_map.json").read_text())
+    by = {p["sym"]: p for p in jmap["globals"]}
+    assert by["ES_ROMCOPY"]["mirrors_rom"] is True and by["ES_ROMCOPY"]["start"] == 0x8000
+    assert "mirrors_rom" not in by["ES_POOL"]
+    pl = list(by.values())
+    assert _allocated_hit(0xFFFF, pl) is None
+    assert _allocated_hit(0x8000, pl) is None
+    assert _allocated_hit(0x7E8000, pl) is not None
+    assert _allocated_hit(0x2180, pl) is not None

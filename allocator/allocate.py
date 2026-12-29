@@ -82,6 +82,9 @@ class Placement:
     # gsu_ram data only: the claim declared `battery = true` (its bytes must
     # survive power-off), which makes the cart header declare a battery.
     battery: bool = False
+    # wram only: the claim declared `mirrors_rom` (a copy of the ROM window
+    # its 16-bit addresses name), carried into symbol_map.json for no_literals.
+    mirrors_rom: bool = False
 
     @property
     def end(self) -> int:
@@ -119,6 +122,7 @@ class SceneMap:
     vblank_transfers: int = 0       # queued GP-DMAs/frame, each paying arm cost
     vblank_cpu_mc: int = 0          # declared NMI CPU time besides DMA (mc)
     vblank_sm_mc: int = 0           # scene_mgr's own NMI time before HDMAEN (mc)
+    vblank_measured: int | None = None   # game.toml [vblank_measured]: the peak that decides
     init_zero: list[str] = field(default_factory=list)   # claim names to zero
     dma_inits: list[tuple] = field(default_factory=list)  # (claim, scope, who)
     regs: list[tuple] = field(default_factory=list)       # (RegClaim, who) — C4
@@ -1803,10 +1807,13 @@ def sa1_header_bytes(placements: list[Placement],
 
     The BW-RAM size byte is sram_header_bytes' rule applied to bwram demand —
     the smallest 1024<<N covering it — so the cart declares what the game
-    claims. No bwram claims -> ROM-only chipset and size 0.
+    claims. Demand is the highest claimed byte, not the claims' sum: a claim
+    pinned with `at` above a gap still has to exist on the cart (a size from
+    the sum mirrors it onto the low bytes). No bwram claims -> ROM-only
+    chipset and size 0.
     """
     sa1 = sub.raw["sa1"]
-    total = sum(p.size for p in placements if p.cls == "bwram")
+    total = max((p.start + p.size for p in placements if p.cls == "bwram"), default=0)
     if total == 0:
         return sa1["map_mode"], sa1["cart_type_rom"], 0
     n = 1
@@ -1828,8 +1835,8 @@ def sram_header_bytes(placements: list[Placement],
     size byte alone but bsnes and real hardware read the chipset byte, so
     BOTH are driven — settlement §2.4/§3.3).
     """
-    total = sum(p.size for p in placements if p.cls == "sram")
-    if total == 0:
+    total = max((p.start + p.size for p in placements if p.cls == "sram"), default=0)   # (the highest
+    if total == 0:                                 #   claimed byte: a pinned claim above a gap too)
         return None
     n = 1
     while (1024 << n) < total:
@@ -2365,7 +2372,8 @@ def place_bytes(cls: str, claims: list[tuple[BytesClaim, str]], scope: str,
                 f"overlaps an earlier placement, another pin, or the "
                 f"system-reserved region. The allocation report shows the "
                 f"live {cls} layout; move the pin to a free range")
-        out.append(Placement(c.name, cls, c.at, c.bytes, scope, who))
+        out.append(Placement(c.name, cls, c.at, c.bytes, scope, who,
+                             mirrors_rom=c.mirrors_rom))
     ordered = sorted(((c, who) for c, who in claims if c.at is None),
                      key=lambda t: (-t[0].bytes, t[0].name))
     for c, who in ordered:
@@ -3000,6 +3008,22 @@ def _gate_needs_short_rearm(global_channels, scenes) -> None:
             "(docs/105 §4)")
 
 
+def _vblank_measured_ok(manifest, sid, sub) -> bool | None:
+    """A scene's MEASURED NMI peak (game.toml [vblank_measured],
+    docs/notes/vblank_measured.md) against the VBlank budget: None when the game measures
+    none (the declared sum decides, as upstream), True when it fits, and a
+    refusal when it does not. The measured figure covers the whole NMI,
+    scene_mgr's own time included, so nothing is added to it."""
+    peaks = dict(manifest.vblank_measured) if manifest is not None else {}
+    if sid not in peaks:
+        return None
+    if peaks[sid] > sub.vblank_budget:
+        _fail_over_budget("vblank-dma", sid, [
+            (f"measured NMI peak ({manifest.vblank_measured_source})", peaks[sid])],
+            sub.vblank_budget, "B/frame")
+    return True
+
+
 def _vblank_cpu_bytes(sm, sub) -> int:
     """A scene's declared NMI CPU time (`[claims.dma] vblank_cpu_mc`, global
     + scene features) in DMA-byte equivalents, rounded up: the VBlank budget
@@ -3044,7 +3068,7 @@ def _sm_nmi_mc(sub, global_channels, scenes) -> int:
 
 
 def _charge_scene_mgr(sub, global_feats, scene_feats, global_channels,
-                      scenes) -> None:
+                      scenes, manifest=None) -> None:
     """Charge scene_mgr's own NMI time to every scene's VBlank budget, once
     the channels of EVERY scene are known (the re-arm block is one code path
     shaped by all of them). Only compositions that carry scene_mgr pay it."""
@@ -3058,6 +3082,9 @@ def _charge_scene_mgr(sub, global_feats, scene_feats, global_channels,
         sm.vblank_sm_mc = mc
         arm_total = sub.vblank_arm_cost * max(sm.vblank_transfers - 1, 0)
         cpu_total = _vblank_cpu_bytes(sm, sub)
+        if _vblank_measured_ok(manifest, sid, sub):
+            sm.vblank_measured = dict(manifest.vblank_measured)[sid]
+            continue                    # (the game's measured peak decides)
         if sm.vblank_bytes + arm_total + cpu_total + sm_b > sub.vblank_budget:
             feats = [*global_feats, *scene_feats[sid]]
             contributors = [(f.name, f.vblank_bytes_per_frame)
@@ -3616,7 +3643,8 @@ def allocate(sub: Substrate, features: dict[str, FeatureDecl],
         # the measured arm cost in byte-equivalents (0 until pinned).
         arm_total = sub.vblank_arm_cost * max(sm.vblank_transfers - 1, 0)
         cpu_total = _vblank_cpu_bytes(sm, sub)
-        if sm.vblank_bytes + arm_total + cpu_total > sub.vblank_budget:
+        if (not _vblank_measured_ok(manifest, sc.id, sub)
+                and sm.vblank_bytes + arm_total + cpu_total > sub.vblank_budget):
             contributors = [(f.name, f.vblank_bytes_per_frame)
                             for f in [*global_feats, *feats]
                             if f.vblank_bytes_per_frame]
@@ -3639,7 +3667,7 @@ def allocate(sub: Substrate, features: dict[str, FeatureDecl],
                      gaps=bool(manifest.channels))
     _gate_needs_short_rearm(global_channels, scenes)
     _prearmed_vs_indirect(global_channels, scenes)
-    _charge_scene_mgr(sub, global_feats, scene_feats, global_channels, scenes)
+    _charge_scene_mgr(sub, global_feats, scene_feats, global_channels, scenes, manifest)
 
     # -- 4. per edge -------------------------------------------------------
     edge_reloads: list[tuple[str, str, int, int | None]] = []
@@ -3905,7 +3933,10 @@ def verify(alloc: Allocation):
                             f"(ch{b.channel}) both drive {shared} in "
                             f"overlapping band {max(a.band[0], b.band[0])}-"
                             f"{min(a.band[1], b.band[1])}")
-        if sm.vblank_bytes + _vblank_cpu_bytes(sm, alloc.substrate) + \
+        if sm.vblank_measured is not None:          # (game.toml [vblank_measured])
+            if sm.vblank_measured > sub.vblank_budget:
+                raise AssertionError(f"VERIFY: measured vblank peak exceeds the budget in '{sid}'")
+        elif sm.vblank_bytes + _vblank_cpu_bytes(sm, alloc.substrate) + \
                 sub.vblank_arm_cost * max(sm.vblank_transfers - 1, 0) + \
                 -(-sm.vblank_sm_mc // sub.dma_mc_per_byte) > \
                 sub.vblank_budget:
@@ -4570,7 +4601,7 @@ def emit(alloc: Allocation, out_dir: str | Path) -> list[Path]:
         # cart (docs/notes/sa1.md). header.inc / init.inc read these through their
         # .ifndef defaults, so every plain rail stays byte-identical.
         mm, ct, n = sa1_header_bytes(alloc.globals_map, sub)
-        bw = sum(p.size for p in alloc.globals_map if p.cls == "bwram")
+        bw = max((p.start + p.size for p in alloc.globals_map if p.cls == "bwram"), default=0)
         glines += [
             "; ---- cart: SA-1 (docs/notes/sa1.md) ----",
             "SF_CART_SA1 = 1",
@@ -4632,7 +4663,7 @@ def emit(alloc: Allocation, out_dir: str | Path) -> list[Path]:
         # No sram claims -> this block is absent and the
         # $00/$00 defaults hold, byte-identically.
         n, cart = hdr
-        total = sum(p.size for p in alloc.globals_map if p.cls == "sram")
+        total = max((p.start + p.size for p in alloc.globals_map if p.cls == "sram"), default=0)
         glines += [
             "; ---- cart header derivation (sram demand -> $FFD8/$FFD6) ----",
             f"SF_HDR_SRAM_SIZE = ${n:02X}"
@@ -4826,7 +4857,9 @@ def emit(alloc: Allocation, out_dir: str | Path) -> list[Path]:
                    f"{f' + {cpu_b} NMI CPU' if cpu_b else ''}"
                    f"{f' + {-(-sm.vblank_sm_mc // sub.dma_mc_per_byte)} scene_mgr' if sm.vblank_sm_mc else ''}"
                    f"/{sub.vblank_budget} B/frame"
-                   f" ({sm.vblank_transfers} transfers)")
+                   f" ({sm.vblank_transfers} transfers)"
+                   + (f"; measured peak {sm.vblank_measured} decides (game.toml [vblank_measured])"
+                      if sm.vblank_measured is not None else ""))
         for ch in _scene_shares(alloc.global_channels,
                                 {sm.scene: sm}).get(sm.scene, []):
             on = [c for c in [*alloc.global_channels, *sm.channels]
@@ -4861,6 +4894,8 @@ def emit(alloc: Allocation, out_dir: str | Path) -> list[Path]:
         d = {"sym": _sym(p), "class": p.cls, "start": p.start, "size": p.size,
              "scope": "global" if p.scope == GLOBAL else p.scope,
              "consumer": p.consumer, "kind": p.kind}
+        if p.mirrors_rom:
+            d["mirrors_rom"] = True
         # rom-backing gate input (docs/37). Emitted only where it means
         # something — a `backed_by` on any other class would be noise the gate
         # never reads, and a key present-but-empty on 40 non-rom placements
