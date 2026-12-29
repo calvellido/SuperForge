@@ -733,6 +733,13 @@ class BytesClaim:             # dp / wram blocks
     # memories — dp -> the boost page in I-RAM, wram -> the boost block in
     # BW-RAM — so the update can run on the second CPU unchanged.
     boost: bool = False
+    # wram only, pinned in $8000-$FFFF: the block is a COPY of the ROM window
+    # its 16-bit addresses name (bank 0's $8000-$FFFF), so code running with
+    # DB = $7E reads ROM labels through it unchanged. Its bare 16-bit range is
+    # then the ROM's (labels, never narrated WRAM), and no_literals checks only
+    # its long $7E form; without this every mask in $8000-$FFFF (#$FFFF,
+    # #$8000) would read as a hand-written address into the copy.
+    mirrors_rom: bool = False
     # internal only (never read from TOML): the placement alignment. The
     # boost page is one direct page and must start on a 256-byte boundary
     # (a D whose low byte is not zero costs a cycle on every DP access).
@@ -1810,7 +1817,8 @@ def load_feature(path: str | Path, substrate: Substrate) -> FeatureDecl:
             w = f"{where} [[claims.{key}]] #{i}"
             opt = {"name": str, "at": int} \
                 | ({"dma_source": bool} if dma_source_allowed else {}) \
-                | ({"boost": bool} if boost_allowed else {})
+                | ({"boost": bool} if boost_allowed else {}) \
+                | ({"mirrors_rom": bool} if key == "wram" else {})
             if t.get("boost") and "at" in t:
                 raise SchemaError(
                     f"{w}: a boost claim cannot be pinned — on a boosted "
@@ -1821,11 +1829,20 @@ def load_feature(path: str | Path, substrate: Substrate) -> FeatureDecl:
                 raise SchemaError(f"{w}: bytes must be positive")
             if "at" in t and t["at"] < 0:
                 raise SchemaError(f"{w}: at must be non-negative")
+            if t.get("mirrors_rom") and not ("at" in t and 0x8000 <= t["at"]
+                                             and t["at"] + t["bytes"] <= 0x10000):
+                raise SchemaError(
+                    f"{w}: a mirrors_rom claim must be pinned inside "
+                    f"$8000-$FFFF — it copies the ROM window those 16-bit "
+                    f"addresses name, which only bank $7E's upper half shares")
+            if t.get("mirrors_rom") and t.get("boost"):
+                raise SchemaError(f"{w}: a mirrors_rom claim cannot be a boost claim")
             out.append(BytesClaim(name=t.get("name", f"{name}_{key}{i if i else ''}"),
                                   bytes=t["bytes"],
                                   dma_source=t.get("dma_source", False),
                                   at=t.get("at"),
-                                  boost=t.get("boost", False)))
+                                  boost=t.get("boost", False),
+                                  mirrors_rom=t.get("mirrors_rom", False)))
         return out
 
     dp = bytes_claims("dp", dma_source_allowed=False, boost_allowed=True)

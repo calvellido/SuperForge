@@ -82,6 +82,9 @@ class Placement:
     # gsu_ram data only: the claim declared `battery = true` (its bytes must
     # survive power-off), which makes the cart header declare a battery.
     battery: bool = False
+    # wram only: the claim declared `mirrors_rom` (a copy of the ROM window
+    # its 16-bit addresses name), carried into symbol_map.json for no_literals.
+    mirrors_rom: bool = False
 
     @property
     def end(self) -> int:
@@ -2366,7 +2369,8 @@ def place_bytes(cls: str, claims: list[tuple[BytesClaim, str]], scope: str,
                 f"overlaps an earlier placement, another pin, or the "
                 f"system-reserved region. The allocation report shows the "
                 f"live {cls} layout; move the pin to a free range")
-        out.append(Placement(c.name, cls, c.at, c.bytes, scope, who))
+        out.append(Placement(c.name, cls, c.at, c.bytes, scope, who,
+                             mirrors_rom=c.mirrors_rom))
     ordered = sorted(((c, who) for c, who in claims if c.at is None),
                      key=lambda t: (-t[0].bytes, t[0].name))
     for c, who in ordered:
@@ -4887,6 +4891,8 @@ def emit(alloc: Allocation, out_dir: str | Path) -> list[Path]:
         d = {"sym": _sym(p), "class": p.cls, "start": p.start, "size": p.size,
              "scope": "global" if p.scope == GLOBAL else p.scope,
              "consumer": p.consumer, "kind": p.kind}
+        if p.mirrors_rom:
+            d["mirrors_rom"] = True
         # rom-backing gate input (docs/37). Emitted only where it means
         # something — a `backed_by` on any other class would be noise the gate
         # never reads, and a key present-but-empty on 40 non-rom placements
