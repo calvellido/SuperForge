@@ -1807,10 +1807,13 @@ def sa1_header_bytes(placements: list[Placement],
 
     The BW-RAM size byte is sram_header_bytes' rule applied to bwram demand —
     the smallest 1024<<N covering it — so the cart declares what the game
-    claims. No bwram claims -> ROM-only chipset and size 0.
+    claims. Demand is the highest claimed byte, not the claims' sum: a claim
+    pinned with `at` above a gap still has to exist on the cart (a size from
+    the sum mirrors it onto the low bytes). No bwram claims -> ROM-only
+    chipset and size 0.
     """
     sa1 = sub.raw["sa1"]
-    total = sum(p.size for p in placements if p.cls == "bwram")
+    total = max((p.start + p.size for p in placements if p.cls == "bwram"), default=0)
     if total == 0:
         return sa1["map_mode"], sa1["cart_type_rom"], 0
     n = 1
@@ -1832,8 +1835,8 @@ def sram_header_bytes(placements: list[Placement],
     size byte alone but bsnes and real hardware read the chipset byte, so
     BOTH are driven — settlement §2.4/§3.3).
     """
-    total = sum(p.size for p in placements if p.cls == "sram")
-    if total == 0:
+    total = max((p.start + p.size for p in placements if p.cls == "sram"), default=0)   # (the highest
+    if total == 0:                                 #   claimed byte: a pinned claim above a gap too)
         return None
     n = 1
     while (1024 << n) < total:
@@ -4598,7 +4601,7 @@ def emit(alloc: Allocation, out_dir: str | Path) -> list[Path]:
         # cart (docs/notes/sa1.md). header.inc / init.inc read these through their
         # .ifndef defaults, so every plain rail stays byte-identical.
         mm, ct, n = sa1_header_bytes(alloc.globals_map, sub)
-        bw = sum(p.size for p in alloc.globals_map if p.cls == "bwram")
+        bw = max((p.start + p.size for p in alloc.globals_map if p.cls == "bwram"), default=0)
         glines += [
             "; ---- cart: SA-1 (docs/notes/sa1.md) ----",
             "SF_CART_SA1 = 1",
@@ -4660,7 +4663,7 @@ def emit(alloc: Allocation, out_dir: str | Path) -> list[Path]:
         # No sram claims -> this block is absent and the
         # $00/$00 defaults hold, byte-identically.
         n, cart = hdr
-        total = sum(p.size for p in alloc.globals_map if p.cls == "sram")
+        total = max((p.start + p.size for p in alloc.globals_map if p.cls == "sram"), default=0)
         glines += [
             "; ---- cart header derivation (sram demand -> $FFD8/$FFD6) ----",
             f"SF_HDR_SRAM_SIZE = ${n:02X}"

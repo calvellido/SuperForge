@@ -138,6 +138,19 @@ def _hdr(rom):
     return p.read_bytes()[HDR:HDR + 0x20]
 
 
+def test_a_pinned_bwram_claim_sizes_the_cart_to_cover_it(tmp_path):
+    """The size byte covers the highest claimed byte, not the claims' sum: a
+    4 KiB claim pinned at $41:0000 needs 128 KiB on the cart (with the sum's
+    4 KiB, $41:0000 would mirror $40:0000)."""
+    b = board(tmp_path, '[[claims.bwram]]\nname = "far"\nbytes = 0x1000\nat = 0x10000\n')
+    man = manifest(tmp_path, 'globals = ["brd"]\n[[scene]]\nid = "a"\nfeatures = []\n')
+    alloc = allocate(SUB, {"brd": b}, NO_STATE, man)
+    emit(alloc, tmp_path / "out")
+    ginc = (tmp_path / "out" / "engine_state_globals.inc").read_text()
+    assert "SF_HDR_SRAM_SIZE = $07" in ginc        # 0x11000 B -> 1024 << 7 = 128 KiB
+    assert "ES_B_FAR_LONG = $410000" in ginc
+
+
 def test_the_sa1_demo_image_carries_the_derived_header():
     h = _hdr("sa1_demo.sfc")
     assert h[0x15] == 0x23, "map mode: SA-1"
